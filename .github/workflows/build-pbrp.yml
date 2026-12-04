@@ -247,3 +247,4 @@ jobs:
             fastboot reboot recovery
             ```
           files: release_out/*
+
