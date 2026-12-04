@@ -24,14 +24,19 @@ jobs:
       - name: Setup Swap & ZRAM (Zero-OOM)
         run: |
           set -euo pipefail
-          # 10 GB disk swap
-          sudo fallocate -l 10G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon -p 10 /swapfile
+          # 10 GB disk swap (use a dedicated file so we never collide with runner's existing /swapfile)
+          SWAP_FILE="/swapfile_ci"
+          sudo swapoff "$SWAP_FILE" 2>/dev/null || true
+          sudo rm -f "$SWAP_FILE"
+          sudo fallocate -l 10G "$SWAP_FILE"
+          sudo chmod 600 "$SWAP_FILE"
+          sudo mkswap "$SWAP_FILE"
+          sudo swapon -p 10 "$SWAP_FILE"
 
           # 12 GB zstd ZRAM (high priority)
-          if sudo modprobe zram 2>/dev/null; then
+          if sudo modprobe zram 2>/dev/null && [ -e /sys/block/zram0/disksize ]; then
+            sudo swapoff /dev/zram0 2>/dev/null || true
+            echo 1 | sudo tee /sys/block/zram0/reset >/dev/null || true
             echo zstd | sudo tee /sys/block/zram0/comp_algorithm >/dev/null || true
             echo 12G | sudo tee /sys/block/zram0/disksize >/dev/null
             sudo mkswap /dev/zram0
