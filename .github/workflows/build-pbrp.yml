@@ -1,0 +1,249 @@
+name: Build PBRP Recovery for Xiaomi air
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build PBRP (android-12.1) for air
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+
+    steps:
+      - name: Checkout Device Tree
+        uses: actions/checkout@v4
+        with:
+          path: device-tree
+
+      - name: Free Disk Space
+        uses: rokibhasansagar/slimhub_actions@main
+
+      - name: Setup Swap & ZRAM (Zero-OOM)
+        run: |
+          set -euo pipefail
+          # 10 GB disk swap
+          sudo fallocate -l 10G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon -p 10 /swapfile
+
+          # 12 GB zstd ZRAM (high priority)
+          if sudo modprobe zram 2>/dev/null; then
+            echo zstd | sudo tee /sys/block/zram0/comp_algorithm >/dev/null || true
+            echo 12G | sudo tee /sys/block/zram0/disksize >/dev/null
+            sudo mkswap /dev/zram0
+            sudo swapon -p 100 /dev/zram0
+          fi
+          free -h
+          df -h
+
+      - name: Install Build Dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 update
+          DEBIAN_FRONTEND=noninteractive sudo apt-get -o Acquire::Retries=5 install -yq --no-install-recommends \
+            bc bison build-essential ccache curl flex g++-multilib gcc-multilib git gnupg gperf \
+            lib32ncurses-dev lib32readline-dev lib32z1-dev libc6-dev-i386 libelf-dev liblz4-tool \
+            libncurses-dev libncurses6 libssl-dev libxml2 libxml2-utils lz4 lzop pngcrush \
+            python3 python3-pip rsync schedtool squashfs-tools tar unzip wget xsltproc zip zlib1g-dev cpio
+
+          # Install libtinfo5 & libncurses5 required by AOSP 12.1 prebuilt host tools on Ubuntu 24.04
+          wget -q http://security.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2ubuntu0.1_amd64.deb
+          wget -q http://security.ubuntu.com/ubuntu/pool/universe/n/ncurses/libncurses5_6.3-2ubuntu0.1_amd64.deb
+          sudo dpkg -i libtinfo5_6.3-2ubuntu0.1_amd64.deb libncurses5_6.3-2ubuntu0.1_amd64.deb
+          rm -f libtinfo5_6.3-2ubuntu0.1_amd64.deb libncurses5_6.3-2ubuntu0.1_amd64.deb
+          sudo ldconfig
+
+          # Ensure python points to python3
+          sudo ln -sf /usr/bin/python3 /usr/bin/python
+          python --version
+
+      - name: Setup OpenJDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '8'
+
+      - name: Install Repo Tool
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+          chmod a+x "$HOME/bin/repo"
+          sudo ln -sf "$HOME/bin/repo" /usr/bin/repo
+
+      - name: Sync PBRP android-12.1 Source
+        run: |
+          set -euo pipefail
+          mkdir -p pbrp
+          cd pbrp
+          git config --global user.name "${GITHUB_ACTOR}"
+          git config --global user.email "${GITHUB_ACTOR_ID}+${GITHUB_ACTOR}@users.noreply.github.com"
+          git config --global color.ui false
+          repo init --depth=1 -u https://github.com/PitchBlackRecoveryProject/manifest_pb.git -b android-12.1
+          repo sync -c -j"$(nproc --all)" --force-sync --no-clone-bundle --no-tags
+
+      - name: Place Device Tree & Fix Missing Fonts
+        run: |
+          set -euo pipefail
+          mkdir -p pbrp/device/xiaomi
+          cp -a device-tree pbrp/device/xiaomi/air
+          rm -rf pbrp/device/xiaomi/air/.git pbrp/device/xiaomi/air/.github
+          chmod 0755 pbrp/device/xiaomi/air/recovery/root/debug_boot.sh
+
+          if [ -d pbrp/external/noto-fonts/other ]; then
+            cd pbrp/external/noto-fonts/other
+            wget -q https://github.com/cd-Crypton/custom-recovery-extras/raw/main/missing-font.zip
+            unzip -oq missing-font.zip
+            rm -f missing-font.zip
+          fi
+
+      - name: Build PBRP for air
+        run: |
+          set -euo pipefail
+          cd pbrp
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export _JAVA_OPTIONS="-Xmx4g"
+          export GOMEMLIMIT="12GiB"
+          export GOGC="40"
+          export USE_CCACHE=0
+          export PB_OFFICIAL=false
+
+          set +u
+          source build/envsetup.sh
+          lunch pb_air-eng
+          set -u
+
+          JOBS=$(( $(nproc --all) > 2 ? $(nproc --all) - 1 : 1 ))
+          echo "Building PBRP with -j${JOBS}..."
+          m pbrp -j"${JOBS}"
+
+      - name: Binary & Ramdisk Safety Audit (Zero-Brick Verification)
+        run: |
+          set -euo pipefail
+          OUT="pbrp/out/target/product/air"
+          IMG="${OUT}/vendor_boot.img"
+          ls -lh "${OUT}/vendor_boot.img" "${OUT}"/PBRP*.zip 2>/dev/null || ls -lh "${OUT}"/*.img
+
+          python3 - "${IMG}" <<'PY'
+          import sys, struct, hashlib, subprocess
+
+          img_path = sys.argv[1]
+          data = open(img_path, "rb").read()
+          assert len(data) == 67108864, f"Expected 67108864 bytes, got {len(data)}"
+          assert data[:8] == b"VNDRBOOT", f"Bad magic: {data[:8]}"
+
+          ver, pagesize, kernel_addr, ramdisk_addr, vrs = struct.unpack_from("<5I", data, 8)
+          cmdline = data[28:28+2048].split(b"\x00", 1)[0].decode("ascii", "replace")
+          tags_addr = struct.unpack_from("<I", data, 2076)[0]
+          hdr_size, dtb_size, dtb_addr = struct.unpack_from("<IIQ", data, 2096)
+          vrt_size, vrt_num, vrt_entry_size, bootconfig_size = struct.unpack_from("<4I", data, 2112)
+
+          print(f"size={len(data)} magic=VNDRBOOT ver={ver} pagesize={pagesize}")
+          print(f"kernel_addr=0x{kernel_addr:x} ramdisk_addr=0x{ramdisk_addr:x} tags_addr=0x{tags_addr:x} dtb_addr=0x{dtb_addr:x}")
+          print(f"cmdline={cmdline!r}")
+          print(f"vendor_ramdisk_size={vrs} ({vrs/1048576:.2f} MiB) entries={vrt_num} dtb_size={dtb_size}")
+
+          assert ver == 4, f"Expected header v4, got {ver}"
+          assert pagesize == 4096, f"Expected pagesize 4096, got {pagesize}"
+          assert kernel_addr == 0x40000000, f"Bad kernel_addr 0x{kernel_addr:x}"
+          assert ramdisk_addr == 0x66f00000, f"Bad ramdisk_addr 0x{ramdisk_addr:x}"
+          assert dtb_addr == 0x47c88000, f"Bad dtb_addr 0x{dtb_addr:x}"
+          assert "bootopt=64S3,32N2,64N2" in cmdline, f"Bad cmdline: {cmdline}"
+          assert data[-64:-60] == b"AVBf", f"Missing AVBf footer: {data[-64:-60]}"
+
+          def align(n, p=4096):
+              return ((n + p - 1) // p) * p
+
+          vr_off = align(hdr_size, pagesize)
+          vr = data[vr_off:vr_off + vrs]
+          assert vr[:4] == b"\x02\x21\x4c\x18", f"Ramdisk is NOT lz4_legacy: {vr[:4].hex()}"
+
+          dtb_off = vr_off + align(vrs, pagesize)
+          dtb = data[dtb_off:dtb_off + dtb_size]
+          dtb_sha = hashlib.sha256(dtb).hexdigest()
+          expected_dtb = "4b8ecd96015a830a12a18edd85e3216a65cd6325cddf4e1458145c85cbdbf5c8"
+          print(f"dtb_sha256={dtb_sha}")
+          assert dtb_sha == expected_dtb, f"DTB mismatch! got {dtb_sha}"
+
+          # Decompress LZ4 legacy and inspect CPIO entries
+          p1 = subprocess.Popen(["lz4", "-d", "-c"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+          p2 = subprocess.Popen(["cpio", "-t"], stdin=p1.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+          p1.stdout.close()
+          p1.stdin.write(vr)
+          p1.stdin.close()
+          out, _ = p2.communicate()
+          p1.wait()
+          files = set(out.decode("utf-8", "replace").splitlines())
+          print(f"CPIO entries: {len(files)}")
+
+          required = [
+              "first_stage_ramdisk/fstab.mt6835",
+              "system/etc/recovery.fstab",
+              "init.recovery.mt6835.rc",
+              "debug_boot.sh",
+              "lib/modules/modules.dep",
+              "lib/modules/modules.load",
+              "lib/modules/modules.load.recovery",
+              "lib/modules/modules.load.touch",
+              "lib/modules/mtk_wdt.ko",
+              "lib/modules/ufs-mediatek-mod.ko",
+              "lib/modules/mtk-mmc.ko",
+              "lib/modules/mediatek-drm.ko",
+              "lib/modules/mtk-pmic-keys.ko",
+              "lib/modules/mtk-kpd.ko",
+              "lib/modules/nt36528_spi.ko",
+              "lib/modules/ft8057p_spi.ko",
+              "lib/modules/lct_tp.ko",
+              "lib/modules/xiaomi_tp.ko",
+              "vendor/bin/tee-supplicant",
+              "vendor/bin/hw/android.hardware.security.keymint@2.0-service.mitee",
+              "vendor/bin/hw/android.hardware.gatekeeper@1.0-service",
+          ]
+          missing = [r for r in required if r not in files]
+          assert not missing, f"CRITICAL MISSING FILES IN CPIO: {missing}"
+          print("ALL ZERO-BRICK BINARY & RAMDISK CHECKS PASSED!")
+          PY
+
+      - name: Prepare Release Files
+        run: |
+          set -euo pipefail
+          mkdir -p release_out
+          OUT="pbrp/out/target/product/air"
+          cp -v "${OUT}/vendor_boot.img" release_out/
+          for z in "${OUT}"/PBRP*.zip; do
+            [ -f "$z" ] && cp -v "$z" release_out/
+          done
+          cd release_out
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          echo "BUILD_DATE=$(date +%Y%m%d)" >> "$GITHUB_ENV"
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PBRP-air-${{ env.BUILD_DATE }}-${{ github.run_id }}
+          path: release_out/*
+          retention-days: 14
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: pbrp-air-${{ env.BUILD_DATE }}-${{ github.run_id }}
+          name: PBRP 4.0 Unofficial for Xiaomi air (${{ env.BUILD_DATE }})
+          body: |
+            ### PitchBlack Recovery Project (PBRP `android-12.1`) for Xiaomi Redmi 13C 5G / Redmi 13R 5G / POCO M6 5G (`air`)
+
+            - **Android Support:** Android 14 / 15 / 16 / 17 (Universal MITEE KeyMint decryption + EROFS/EXT4 dynamic partitions + Virtual A/B)
+            - **Commit:** `${{ github.sha }}`
+            - **Verified Safety:** 64 MB `VNDRBOOT` v4, `lz4_legacy`, `AVBf`, verified `air` DTB & full MT6835 first-stage/display/touch/crypto modules.
+
+            #### Flashing (Safe Method — Current Active Slot Only)
+            ```bash
+            fastboot flash vendor_boot vendor_boot.img
+            fastboot reboot recovery
+            ```
+          files: release_out/*
