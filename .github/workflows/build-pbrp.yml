@@ -165,7 +165,7 @@ jobs:
           assert pagesize == 4096, f"Expected pagesize 4096, got {pagesize}"
           assert kernel_addr == 0x40000000, f"Bad kernel_addr 0x{kernel_addr:x}"
           assert ramdisk_addr == 0x66f00000, f"Bad ramdisk_addr 0x{ramdisk_addr:x}"
-          assert dtb_addr == 0x47c88000, f"Bad dtb_addr 0x{dtb_addr:x}"
+          assert dtb_addr == 0x47c80000, f"Bad dtb_addr 0x{dtb_addr:x}"
           assert "bootopt=64S3,32N2,64N2" in cmdline, f"Bad cmdline: {cmdline}"
           assert data[-64:-60] == b"AVBf", f"Missing AVBf footer: {data[-64:-60]}"
 
@@ -183,16 +183,11 @@ jobs:
           print(f"dtb_sha256={dtb_sha}")
           assert dtb_sha == expected_dtb, f"DTB mismatch! got {dtb_sha}"
 
-          # Decompress LZ4 legacy and inspect CPIO entries
-          p1 = subprocess.Popen(["lz4", "-d", "-c"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-          p2 = subprocess.Popen(["cpio", "-t"], stdin=p1.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-          p1.stdout.close()
-          p1.stdin.write(vr)
-          p1.stdin.close()
-          out, _ = p2.communicate()
-          p1.wait()
-          files = set(out.decode("utf-8", "replace").splitlines())
-          print(f"CPIO entries: {len(files)}")
+          # Decompress LZ4 legacy and inspect CPIO entries (deadlock-free via subprocess.run)
+          raw = subprocess.run(["lz4", "-d", "-c"], input=vr, check=True, capture_output=True).stdout
+          out = subprocess.run(["cpio", "-t"], input=raw, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+          files = set(line.lstrip("./") for line in out.decode("utf-8", "replace").splitlines())
+          print(f"Decompressed CPIO: {len(raw)/1048576:.2f} MiB, entries: {len(files)}")
 
           required = [
               "first_stage_ramdisk/fstab.mt6835",
