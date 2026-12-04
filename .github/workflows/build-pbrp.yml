@@ -56,14 +56,17 @@ jobs:
             python3 python3-pip rsync schedtool squashfs-tools tar unzip wget xsltproc zip zlib1g-dev cpio
 
           # Install libtinfo5 & libncurses5 required by AOSP 12.1 prebuilt host tools on Ubuntu 24.04
-          # Use the runner's own Ubuntu mirror (jammy universe) so there are no hardcoded .deb versions or 403s
-          MIRROR=$(grep -oE 'https?://[^ ]+/ubuntu' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null | head -n 1 || echo "http://azure.archive.ubuntu.com/ubuntu")
+          MIRROR=$(head -n 1 /etc/apt/apt-mirrors.txt 2>/dev/null | awk '{print $1}' || true)
+          [ -n "$MIRROR" ] || MIRROR="http://archive.ubuntu.com/ubuntu"
+          echo "Using Ubuntu mirror for jammy ncurses5: $MIRROR"
           printf 'deb %s jammy universe\ndeb %s jammy-updates universe\n' "$MIRROR" "$MIRROR" | sudo tee /etc/apt/sources.list.d/jammy-ncurses5.list >/dev/null
-          sudo apt-get -o Acquire::Retries=5 update
-          DEBIAN_FRONTEND=noninteractive sudo apt-get -o Acquire::Retries=5 install -yq --no-install-recommends libtinfo5 libncurses5 || {
+          if sudo apt-get -o Acquire::Retries=5 update && DEBIAN_FRONTEND=noninteractive sudo apt-get -o Acquire::Retries=5 install -yq --no-install-recommends libtinfo5 libncurses5; then
+            echo "Installed official jammy libtinfo5 + libncurses5"
+          else
+            echo "Falling back to libncurses6/libtinfo6 symlinks"
             sudo ln -sf /lib/x86_64-linux-gnu/libncurses.so.6 /lib/x86_64-linux-gnu/libncurses.so.5
             sudo ln -sf /lib/x86_64-linux-gnu/libtinfo.so.6 /lib/x86_64-linux-gnu/libtinfo.so.5
-          }
+          fi
           sudo rm -f /etc/apt/sources.list.d/jammy-ncurses5.list
           sudo ldconfig
           ldconfig -p | grep -E 'lib(ncurses|tinfo)\.so\.5' || true
